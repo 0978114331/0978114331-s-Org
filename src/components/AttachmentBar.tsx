@@ -16,12 +16,14 @@ export function AttachmentTriggerButton({
   onFilesAdded,
   onError,
   isKm,
+  variant = 'outline',
 }: {
   disabled?: boolean;
   count: number;
   onFilesAdded: (items: ChatAttachment[]) => void;
   onError: (msg: string) => void;
   isKm?: boolean;
+  variant?: 'outline' | 'composer';
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -70,7 +72,11 @@ export function AttachmentTriggerButton({
         type="button"
         disabled={disabled || count >= MAX_ATTACHMENTS}
         onClick={() => inputRef.current?.click()}
-        className="btn-outline !px-3 !py-2.5 shrink-0"
+        className={
+          variant === 'composer'
+            ? 'grid place-items-center w-9 h-9 rounded-full text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors shrink-0'
+            : 'btn-outline !px-3 !py-2.5 shrink-0'
+        }
         title={isKm ? 'ភ្ជាប់រូបភាព PDF ឬកូដ' : 'Attach image, PDF, or code file'}
         aria-label={isKm ? 'ភ្ជាប់ឯកសារ ឬរូបភាព' : 'Attach file or image'}
       >

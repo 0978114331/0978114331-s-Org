@@ -26,9 +26,10 @@ export interface MappedAiError {
   message: string;
 }
 
-const MAX_HISTORY_MESSAGES = 30;
+const MAX_HISTORY_MESSAGES = 16;
 const MAX_MESSAGE_CHARS = 16000;
 const MAX_ATTACHMENTS_PER_MESSAGE = 4;
+const MAX_INLINE_DATA_TURNS = 2;
 
 export function buildGeminiParts(text: string, attachments?: unknown): GeminiPart[] {
   const parts: GeminiPart[] = [];
@@ -110,6 +111,23 @@ export function buildChatContents(messages: unknown): GeminiContentItem[] {
 
   if (sliced.length === 0 || sliced[sliced.length - 1].role !== 'user') {
     throw new Error('Please enter a message or attach a file.');
+  }
+
+  // Keep binary inlineData (images/PDFs) only on the latest few user turns so multi-turn follow-ups don't exhaust TPM quotas
+  let binaryTurnsSeen = 0;
+  for (let i = sliced.length - 1; i >= 0; i--) {
+    const turn = sliced[i];
+    if (turn.role !== 'user') continue;
+    const hasInline = turn.parts.some((p) => 'inlineData' in p);
+    if (!hasInline) continue;
+    binaryTurnsSeen++;
+    if (binaryTurnsSeen > MAX_INLINE_DATA_TURNS) {
+      turn.parts = turn.parts.map((p) =>
+        'inlineData' in p
+          ? { text: `[Earlier ${p.inlineData.mimeType.startsWith('image/') ? 'image' : 'PDF'} attachment omitted from older turn to conserve quota]` }
+          : p
+      );
+    }
   }
 
   return sliced;
@@ -218,6 +236,43 @@ function unwrapNestedErrorMessage(raw: string): { message: string; code?: number
   return { message: current, code, statusText };
 }
 
+function extractRetrySeconds(message: string): number | null {
+  const match = message.match(/retry\s+in\s+(\d+(?:\.\d+)?)\s*s/i);
+  if (!match) return null;
+  const parsed = Math.ceil(Number(match[1]));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function isRateLimitOrTransientError(err: unknown): boolean {
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : '';
+  const unwrapped = unwrapNestedErrorMessage(rawMessage);
+  const statusFromErr =
+    typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : unwrapped.code;
+
+  if (statusFromErr === 429 || (typeof statusFromErr === 'number' && statusFromErr >= 500 && statusFromErr < 600)) {
+    return true;
+  }
+
+  const upper = `${unwrapped.message} ${unwrapped.statusText ?? ''}`.toUpperCase();
+  return (
+    upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('RATE LIMIT') ||
+    upper.includes('QUOTA') ||
+    upper.includes('503') ||
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('HIGH DEMAND') ||
+    upper.includes('ECONNRESET') ||
+    upper.includes('ETIMEDOUT')
+  );
+}
+
 export function mapGeminiError(err: unknown): MappedAiError {
   const rawMessage =
     err instanceof Error
@@ -275,11 +330,15 @@ export function mapGeminiError(err: unknown): MappedAiError {
     };
   }
 
-  if (statusFromErr === 429 || upper.includes('RESOURCE_EXHAUSTED') || upper.includes('RATE LIMIT')) {
+  if (statusFromErr === 429 || upper.includes('RESOURCE_EXHAUSTED') || upper.includes('RATE LIMIT') || upper.includes('QUOTA')) {
+    const retrySec = extractRetrySeconds(cleanMessage);
+    const waitHint = retrySec
+      ? `Please wait ~${retrySec}s and click Retry`
+      : 'Please wait a short moment and click Retry';
     return {
       status: 429,
       code: 'RESOURCE_EXHAUSTED',
-      message: 'AI rate limit or quota exceeded. Please wait a moment or check your billing/quota in Settings > Secrets.',
+      message: `AI rate limit or quota exceeded. ${waitHint}, or check your Gemini API billing/quota in Settings > Secrets.`,
     };
   }
 

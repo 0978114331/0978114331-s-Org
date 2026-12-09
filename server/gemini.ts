@@ -6,9 +6,16 @@ import {
   extractResponseText,
   getAssistantSystemInstruction,
   getToolSystemInstruction,
+  isRateLimitOrTransientError,
 } from './aiPrompts.ts';
 
-const GEMINI_MODEL = 'gemini-4-hydrogen';
+const MODEL_CANDIDATES = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+
+export interface ToolChatContext {
+  slug: string;
+  name?: string;
+  description?: string;
+}
 
 function getClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -25,33 +32,25 @@ function getClient(): GoogleGenAI {
   });
 }
 
-function isRetryableError(err: unknown): boolean {
-  const status =
-    typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
-      ? (err as { status: number }).status
-      : 0;
-  if (status >= 500 && status < 600) return true;
-  const msg = err instanceof Error ? err.message.toUpperCase() : String(err ?? '').toUpperCase();
-  return (
-    msg.includes('503') ||
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('HIGH DEMAND') ||
-    msg.includes('ECONNRESET') ||
-    msg.includes('ETIMEDOUT')
-  );
-}
-
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+async function runWithModelFallback<T>(
+  runner: (model: string) => Promise<T>
+): Promise<T> {
   let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      if (!isRetryableError(err) || attempt === maxAttempts) {
-        throw err;
+  for (let mIdx = 0; mIdx < MODEL_CANDIDATES.length; mIdx++) {
+    const model = MODEL_CANDIDATES[mIdx];
+    const maxAttempts = mIdx === 0 ? 2 : 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await runner(model);
+      } catch (err) {
+        lastError = err;
+        if (!isRateLimitOrTransientError(err)) {
+          throw err;
+        }
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 650 * attempt));
+        }
       }
-      await new Promise((resolve) => setTimeout(resolve, 700 * Math.pow(2, attempt - 1)));
     }
   }
   throw lastError;
@@ -59,45 +58,62 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
 
 export async function* streamChatReply(
   messages: unknown,
-  lang?: string
+  lang?: string,
+  toolContext?: ToolChatContext
 ): AsyncGenerator<string> {
   const ai = getClient();
   const contents = buildChatContents(messages);
-  const systemInstruction = getAssistantSystemInstruction(lang);
+  const systemInstruction = toolContext?.slug
+    ? getToolSystemInstruction(
+        toolContext.slug,
+        toolContext.name,
+        toolContext.description,
+        lang
+      )
+    : getAssistantSystemInstruction(lang);
 
   let yieldedAny = false;
   let blockReason: string | undefined;
   let lastStreamError: unknown;
 
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const stream = await ai.models.generateContentStream({
-        model: GEMINI_MODEL,
-        contents,
-        config: {
-          systemInstruction,
-        },
-      });
+  for (let mIdx = 0; mIdx < MODEL_CANDIDATES.length; mIdx++) {
+    const model = MODEL_CANDIDATES[mIdx];
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const stream = await ai.models.generateContentStream({
+          model,
+          contents,
+          config: {
+            systemInstruction,
+          },
+        });
 
-      for await (const chunk of stream) {
-        const c = chunk as GenerateContentResponse;
-        if (c.promptFeedback?.blockReason) {
-          blockReason = String(c.promptFeedback.blockReason);
+        for await (const chunk of stream) {
+          const c = chunk as GenerateContentResponse;
+          if (c.promptFeedback?.blockReason) {
+            blockReason = String(c.promptFeedback.blockReason);
+          }
+          const text = extractResponseText(c);
+          if (text) {
+            yieldedAny = true;
+            yield text;
+          }
         }
-        const text = extractResponseText(c);
-        if (text) {
-          yieldedAny = true;
-          yield text;
+        lastStreamError = undefined;
+        break;
+      } catch (err) {
+        lastStreamError = err;
+        if (yieldedAny || !isRateLimitOrTransientError(err)) {
+          throw err;
+        }
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 650));
         }
       }
-      lastStreamError = undefined;
+    }
+
+    if (!lastStreamError) {
       break;
-    } catch (err) {
-      lastStreamError = err;
-      if (yieldedAny || !isRetryableError(err) || attempt === 3) {
-        throw err;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 700 * Math.pow(2, attempt - 1)));
     }
   }
 
@@ -109,9 +125,9 @@ export async function* streamChatReply(
     if (blockReason) {
       throw new Error(`The request could not be answered (${blockReason}). Please rephrase your message.`);
     }
-    const fallback: GenerateContentResponse = await withRetry(() =>
+    const fallback: GenerateContentResponse = await runWithModelFallback((model) =>
       ai.models.generateContent({
-        model: GEMINI_MODEL,
+        model,
         contents,
         config: {
           systemInstruction,
@@ -146,9 +162,9 @@ export async function runToolPrompt(params: {
     params.lang
   );
 
-  const response: GenerateContentResponse = await withRetry(() =>
+  const response: GenerateContentResponse = await runWithModelFallback((model) =>
     ai.models.generateContent({
-      model: GEMINI_MODEL,
+      model,
       contents: { parts },
       config: {
         systemInstruction,

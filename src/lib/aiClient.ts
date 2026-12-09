@@ -16,6 +16,11 @@ export interface AiChatMessage {
 export async function streamAssistantChat(params: {
   messages: AiChatMessage[];
   lang?: string;
+  toolContext?: {
+    slug: string;
+    name?: string;
+    description?: string | null;
+  };
   signal?: AbortSignal;
   onChunk: (text: string) => void;
 }): Promise<void> {
@@ -34,6 +39,13 @@ export async function streamAssistantChat(params: {
         })),
       })),
       lang: params.lang,
+      toolContext: params.toolContext
+        ? {
+            slug: params.toolContext.slug,
+            name: params.toolContext.name,
+            description: params.toolContext.description ?? undefined,
+          }
+        : undefined,
     }),
     signal: params.signal,
   });

@@ -21,9 +21,10 @@ async function startServer() {
   });
 
   app.post('/api/ai/chat', async (req, res) => {
-    const { messages, lang } = (req.body ?? {}) as {
+    const { messages, lang, toolContext } = (req.body ?? {}) as {
       messages?: unknown;
       lang?: string;
+      toolContext?: { slug?: string; name?: string; description?: string };
     };
 
     try {
@@ -45,8 +46,18 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
+    const safeToolContext =
+      toolContext && typeof toolContext.slug === 'string' && toolContext.slug.trim()
+        ? {
+            slug: toolContext.slug.trim(),
+            name: typeof toolContext.name === 'string' ? toolContext.name : undefined,
+            description:
+              typeof toolContext.description === 'string' ? toolContext.description : undefined,
+          }
+        : undefined;
+
     try {
-      for await (const chunk of streamChatReply(messages, lang)) {
+      for await (const chunk of streamChatReply(messages, lang, safeToolContext)) {
         res.write(`data: ${JSON.stringify({ text: chunk })}\n\n`);
       }
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);

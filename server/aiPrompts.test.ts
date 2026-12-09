@@ -6,6 +6,7 @@ import {
   extractResponseText,
   getAssistantSystemInstruction,
   getToolSystemInstruction,
+  isRateLimitOrTransientError,
   mapGeminiError,
 } from './aiPrompts.ts';
 
@@ -115,6 +116,43 @@ test('mapGeminiError unwraps nested 503 high-demand JSON payloads cleanly', () =
   assert.equal(mapped.code, 'SERVICE_UNAVAILABLE');
   assert.doesNotMatch(mapped.message, /^\{/);
   assert.match(mapped.message, /high demand/i);
+});
+
+test('buildChatContents trims older inlineData attachments while keeping recent two turns', () => {
+  const contents = buildChatContents([
+    {
+      role: 'user',
+      content: 'Turn 1',
+      attachments: [{ name: 'old.png', mimeType: 'image/png', kind: 'image', data: 'OLD' }],
+    },
+    { role: 'assistant', content: 'Answer 1' },
+    {
+      role: 'user',
+      content: 'Turn 2',
+      attachments: [{ name: 'mid.png', mimeType: 'image/png', kind: 'image', data: 'MID' }],
+    },
+    { role: 'assistant', content: 'Answer 2' },
+    {
+      role: 'user',
+      content: 'Turn 3',
+      attachments: [{ name: 'new.png', mimeType: 'image/png', kind: 'image', data: 'NEW' }],
+    },
+  ]);
+
+  const firstParts = contents[0].parts;
+  assert.ok(!firstParts.some((p) => 'inlineData' in p), 'Oldest turn inlineData should be pruned');
+  assert.ok(contents[2].parts.some((p) => 'inlineData' in p), 'Second latest turn should keep inlineData');
+  assert.ok(contents[4].parts.some((p) => 'inlineData' in p), 'Latest turn should keep inlineData');
+});
+
+test('isRateLimitOrTransientError recognizes 429, quota, and 503 errors', () => {
+  assert.equal(isRateLimitOrTransientError(Object.assign(new Error('quota exceeded'), { status: 429 })), true);
+  assert.equal(isRateLimitOrTransientError(new Error('RESOURCE_EXHAUSTED: Please retry in 12s')), true);
+  assert.equal(isRateLimitOrTransientError(Object.assign(new Error('Bad Request'), { status: 400 })), false);
+
+  const mapped = mapGeminiError(new Error('Quota exceeded. Please retry in 18.2s.'));
+  assert.equal(mapped.status, 429);
+  assert.match(mapped.message, /19s/);
 });
 
 
